@@ -7,9 +7,10 @@
 //! Fase 2: ukuran setengah + max health setengah (modifier permanen).
 
 use mod_api::{
-    self, AttributeModifier, AttributeOperation, EntityRef, EntitySizeEvent, Flow, Host, Hooks,
-    Identifier, LivingFallEvent, LivingJumpPowerEvent, LoopContext, ModifierLifetime,
-    PlayerLoggedInEvent, PlayerLoggedOutEvent, ServerHost, Text,
+    self, AttributeModifier, AttributeOperation, EntityRef, EntitySizeEvent, EntityTickPostEvent,
+    Flow, Host, HostSide, Hooks, Identifier, LivingDeathEvent, LivingFallEvent,
+    LivingJumpPowerEvent, LoopContext, ModifierLifetime, PlayerLoggedInEvent, PlayerLoggedOutEvent,
+    ServerHost, Text,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -26,6 +27,10 @@ const SLIME_SIZE: f32 = 0.5;
 const SHRUNK_SIZE: f32 = 0.25;
 /// Pengali lompat pemain Slime (1.5x lompat vanilla).
 const JUMP_POWER_MULT: f32 = 1.5;
+/// Kecepatan vertikal luncuran udara (lompat kedua di udara).
+const LAUNCH_VELOCITY: f64 = 1.0;
+/// Health pemain Slime setelah mengecil ganti mati.
+const SHRUNK_HEALTH: f32 = 5.0;
 
 /// Status ras per pemain yang sedang online.
 ///
@@ -42,6 +47,10 @@ struct Mod {
     /// Entity id yang sudah dicek marker-nya dan BUKAN Slime (biar cek mahal
     /// lewat `Host` cuma sekali per entity per sesi).
     checked: Mutex<HashSet<u32>>,
+    /// Apakah pemain sedang menahan tombol lompat (tick sebelumnya).
+    was_jumping: Mutex<HashMap<u32, bool>>,
+    /// Pemain yang sudah memakai luncuran udara sejak terakhir menyentuh tanah.
+    air_jumped: Mutex<HashSet<u32>>,
 }
 
 impl Mod {
@@ -58,6 +67,8 @@ impl Mod {
         if let Some(entity_id) = self.uuid_to_entity.lock().unwrap().remove(&uuid) {
             self.slimes.lock().unwrap().remove(&entity_id);
             self.shrunk.lock().unwrap().remove(&entity_id);
+            self.was_jumping.lock().unwrap().remove(&entity_id);
+            self.air_jumped.lock().unwrap().remove(&entity_id);
         }
         self.checked.lock().unwrap().clear();
     }
@@ -135,6 +146,28 @@ fn jump_power(power: f32, is_slime: bool) -> f32 {
     }
 }
 
+/// Apakah pemain boleh meluncur ke udara: baru menekan lompat, sedang di
+/// udara, dan belum memakai luncuran sejak terakhir menyentuh tanah.
+fn should_launch(jumping: bool, was_jumping: bool, on_ground: bool, air_jumped: bool) -> bool {
+    jumping && !was_jumping && !on_ground && !air_jumped
+}
+
+/// Hapus modifier mengecil (Fase 4) saat pemain join lagi: kembali ke bentuk
+/// Slime biasa (max HP 10). Dipanggil dari `player_logged_in`.
+fn reset_shrink(host: &mut dyn ServerHost, entity: EntityRef) {
+    let Some(living) = host.living(entity) else {
+        return;
+    };
+    let Ok(shrunk_id) = Identifier::parse(SHRUNK_MARKER_ID) else {
+        return;
+    };
+    if living.remove_attribute_modifier(&mut *host, MAX_HEALTH_ATTR, &shrunk_id) {
+        if let Some(max) = living.max_health(&*host) {
+            let _ = living.set_health(&mut *host, max);
+        }
+    }
+}
+
 #[mod_api::sunrise_mod]
 impl Hooks for Mod {
     /// Pemain join: jadikan Slime (modifier permanen + daftar + sapa).
@@ -142,6 +175,7 @@ impl Hooks for Mod {
         if let Some(player) = host.player(event.player) {
             let entity = player.entity();
             ensure_slime_health(host, entity);
+            reset_shrink(host, entity);
             self.register_slime(event.player, entity.id());
             let _ = player.tell(host, Text::literal(greeting(event.name)));
         }
@@ -189,6 +223,90 @@ impl Hooks for Mod {
     fn living_jump_power(&self, _context: &dyn LoopContext, event: &mut LivingJumpPowerEvent<'_>) {
         if event.kind == "minecraft:player" && self.is_slime(event.entity) {
             event.power = jump_power(event.power, true);
+        }
+    }
+
+    /// Kematian: pemain Slime yang belum mengecil tidak mati — dia mengecil
+    /// (ukuran seperempat, max HP 5) dan tetap hidup dengan 5 health.
+    fn living_death(&self, host: &mut dyn ServerHost, event: &mut LivingDeathEvent<'_>) -> Flow {
+        if event.kind != "minecraft:player"
+            || !self.is_slime(event.entity)
+            || self.shrunk.lock().unwrap().contains(&event.entity)
+        {
+            return Flow::Continue;
+        }
+        let Some(entity) = host.entity(event.entity) else {
+            return Flow::Continue;
+        };
+        let Some(living) = host.living(entity) else {
+            return Flow::Continue;
+        };
+        let Ok(shrunk_id) = Identifier::parse(SHRUNK_MARKER_ID) else {
+            return Flow::Continue;
+        };
+        let modifier =
+            AttributeModifier::new(shrunk_id, -0.5, AttributeOperation::AddMultipliedTotal);
+        if !living.add_attribute_modifier(
+            &mut *host,
+            MAX_HEALTH_ATTR,
+            modifier,
+            ModifierLifetime::Permanent,
+        ) {
+            return Flow::Continue;
+        }
+        let _ = living.set_health(&mut *host, SHRUNK_HEALTH);
+        self.shrunk.lock().unwrap().insert(event.entity);
+        if let Some(uuid) = entity.uuid(&mut *host) {
+            if let Some(player) = host.player(uuid) {
+                let _ = player.tell(
+                    &mut *host,
+                    Text::literal(
+                        "Kamu hampir mati — tapi sebagai Slime, kamu mengecil dan selamat!",
+                    ),
+                );
+            }
+        }
+        Flow::Cancel
+    }
+
+    /// Tiap tick (server): luncuran udara pemain Slime — lompat kedua di
+    /// udara meluncurkan pemain ke atas, sekali sampai menyentuh tanah lagi.
+    fn entity_tick_post(&self, host: HostSide<'_>, event: &mut EntityTickPostEvent<'_>) {
+        let HostSide::Server(host) = host else {
+            return;
+        };
+        for (index, entity_id) in event.entities.iter().enumerate() {
+            let Some(kind) = event.kinds.get(index) else {
+                continue;
+            };
+            if *kind != "minecraft:player" || !self.is_slime(*entity_id) {
+                continue;
+            }
+            let Some(entity) = host.entity(*entity_id) else {
+                continue;
+            };
+            let Some(living) = host.living(entity) else {
+                continue;
+            };
+            let jumping = living.is_jumping(&*host).unwrap_or(false);
+            let on_ground = entity.on_ground(&*host).unwrap_or(true);
+            let was_jumping = self
+                .was_jumping
+                .lock()
+                .unwrap()
+                .get(entity_id)
+                .copied()
+                .unwrap_or(false);
+            let air_jumped = self.air_jumped.lock().unwrap().contains(entity_id);
+            if on_ground {
+                self.air_jumped.lock().unwrap().remove(entity_id);
+            } else if should_launch(jumping, was_jumping, on_ground, air_jumped) {
+                if let Some(vel) = entity.velocity(&*host) {
+                    let _ = entity.set_velocity(&mut *host, [vel[0], LAUNCH_VELOCITY, vel[2]]);
+                }
+                self.air_jumped.lock().unwrap().insert(*entity_id);
+            }
+            self.was_jumping.lock().unwrap().insert(*entity_id, jumping);
         }
     }
 }
@@ -245,5 +363,19 @@ mod tests {
     fn jump_power_boosts_slimes_only() {
         assert_eq!(jump_power(0.42, true), 0.42 * JUMP_POWER_MULT);
         assert_eq!(jump_power(0.42, false), 0.42);
+    }
+
+    #[test]
+    fn launch_only_on_fresh_jump_press_mid_air() {
+        // Tekan lompat baru di udara, belum luncur: boleh.
+        assert!(should_launch(true, false, false, false));
+        // Menahan tombol: tidak (bukan tekanan baru).
+        assert!(!should_launch(true, true, false, false));
+        // Di tanah: tidak.
+        assert!(!should_launch(true, false, true, false));
+        // Sudah luncur sekali: tidak.
+        assert!(!should_launch(true, false, false, true));
+        // Tidak menekan lompat: tidak.
+        assert!(!should_launch(false, false, false, false));
     }
 }
