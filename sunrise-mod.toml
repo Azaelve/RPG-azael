@@ -1,7 +1,11 @@
 id = "slime_rpg"
 name = "slime rpg"
 version = "0.1.0"
-description = ""
-authors = []
-# A content mod: blocks, items and mob effects from data/ and assets/, no code.
+description = "Remake Slime Origin Remastered (MIT) buat Starling: jadi Slime — lebih kecil, lompat lebih tinggi, tanpa fall damage."
+authors = ["Azaelve"]
+# A native mod: Rust in src/, compiled by `cargo sunrise-mod build` against the game build [native] pins, beside data/ and assets/.
 side = "both"
+
+[native]
+game = "26.3"
+sunrise = "94256510f74e6843754e0a93fd9e4da7e45b1056"

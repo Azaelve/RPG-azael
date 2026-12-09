@@ -61,3 +61,7 @@ Pilih ras Slime saat join + ukuran player lebih kecil + kemampuan dasar slime (t
 - File `.smod` native di-compile Starling di HP pas install (Compile di Options > Mods).
 - Bot di Zennith sedang dimatikan (wabot, akane, free-pi, opencode, bittime-scalp) — jangan dinyalakan; restart menunggu perintah user.
 - Jangan download file game Mojang; `cargo sunrise-mod run` butuh resources game (sunrise-prepare + Java 25+).
+
+## 7. Progress autopilot (2026-12-09)
+
+- **Fase 1 — SELESAI.** Convert ke native (`[native]` game 26.3 + sunrise 94256510, `Cargo.toml`, `src/lib.rs`), contoh Glowing Amethyst dihapus, hook `player_logged_in` (daftar pemain sebagai Slime + sapa) + `player_logged_out` (cleanup). `cargo test` 2/2, `check` PASS, `build` PASS → `slime_rpg.smod` 7.082 byte. Warning: `is_slime` belum dipakai (dipakai mulai Fase 2).
