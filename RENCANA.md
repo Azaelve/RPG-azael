@@ -31,16 +31,32 @@ Proyek: `/root/slime-rpg` di Zennith. Mod id: `slime_rpg`. Target: Starling 0.9.
 | Fitur asli | Hook / API Sunrise | Status |
 |---|---|---|
 | Pilih ras saat join | `player_logged_in` (server, sekali per join) | Bisa — hook ada |
-| Ukuran lebih kecil | `entity_size` v2 (collect; ubah width/height/eye height, fire tiap tick buat player) | Bisa — hook ada |
-| Max health setengah (saat mengecil) | Attribute modifier (`item_attribute_modifier` / atribut `minecraft:scale` & max health) | Perlu verifikasi mekanisme pastinya |
-| Tanpa fall damage | `living_fall` (cancel; ubah distance & damage multiplier) | Bisa — hook ada |
-| Lompat lebih tinggi | `living_jump_power` (`living_jump` sendiri listen-only, velocity read-only) | Bisa via `living_jump_power` |
-| Luncur ke udara | `player_velocity` / jump power | Perlu verifikasi |
-| Gerak lebih lambat | `movement_input` / `entity_move` / `player_move` | Perlu verifikasi |
-| Mantul di semua blok | `bounce_restitution` — **block-scoped** (nempel ke state blok, bukan ke player) | Perlu verifikasi — alternatif: `living_fall` + velocity, atau attach ke banyak state |
-| Mengecil ganti mati | `living_death` (server, **cancellable**: cancel + heal biar tetap hidup) | Bisa — hook ada |
-| Terbakar di biome panas | `entity_tick_pre`/`entity_tick_post` + baca suhu biome | Perlu verifikasi cara baca suhu biome |
-| Summon slime | Spawn entity via host API | **Belum terkonfirmasi** — ada `spawn_placements` di SDK, method host-nya belum ketemu; cek panduan for-agents / API docs sebelum implementasi |
+| Ukuran lebih kecil | `entity_size` v2 (collect; ubah width/height/eye height, fire tiap tick buat player) | Bisa — diimplementasi Fase 2 (×0.5, ×0.25 saat mengecil) |
+| Max health setengah (saat mengecil) | Attribute modifier (`item_attribute_modifier` / atribut `minecraft:scale` & max health) | Bisa — `living_add_attribute_modifier` permanen di `minecraft:max_health` (Fase 2 & 4) |
+| Tanpa fall damage | `living_fall` (cancel; ubah distance & damage multiplier) | Bisa — diimplementasi Fase 3 (`Flow::Cancel`) |
+| Lompat lebih tinggi | `living_jump_power` (`living_jump` sendiri listen-only, velocity read-only) | Bisa via `living_jump_power` ×1.5 (Fase 3) |
+| Luncur ke udara | `player_velocity` / jump power | Bisa — `player_velocity` ternyata listen-only; diimplementasi sebagai double-jump lewat `entity_set_velocity` di `entity_tick_post` (Fase 4) |
+| Gerak lebih lambat | `movement_input` / `entity_move` / `player_move` | Bisa — `living_speed` ×0.8 (Fase 5) |
+| Mantul di semua blok | `bounce_restitution` — **block-scoped** (nempel ke state blok, bukan ke player) | Bisa — pendekatan tick: lacak vy + on_ground di `entity_tick_post`, pantul 55% (maks 1.2) saat mendarat dari jatuh kencang (Fase 5) |
+| Mengecil ganti mati | `living_death` (server, **cancellable**: cancel + heal biar tetap hidup) | Bisa — diimplementasi Fase 4 (cancel + heal 5 + modifier `slime_rpg:shrunk`) |
+| Terbakar di biome panas | `entity_tick_pre`/`entity_tick_post` + baca suhu biome | Bisa — `level_biome_at` + `level_biome_properties`, suhu ≥1.0 → terbakar 40 tick (Fase 5) |
+| Summon slime | Spawn entity via host API | Bisa — `LevelRef::spawn_mob` + NBT Size 1, dipicu `/slime summon` (Fase 5) |
+
+## 8. Tes di Starling 0.9.1 (bagian user, belum dites)
+
+Mod ini baru lolos `check`/`build` + unit test di server — belum pernah jalan di game. Yang perlu dites di HP:
+
+1. Copy `slime_rpg.smod` ke `sunrise-mods/`, aktifkan `mod.slime_rpg:true` di `sunrise-mods.txt`, Compile native di Options > Mods.
+2. Join world: sapaan "Kamu adalah Slime" muncul; pemain terlihat setengah ukuran (cek dari sudut pandang orang ketiga / teman).
+3. Max HP jadi 10 hati (bukan 20).
+4. Lompat lebih tinggi dari biasa; lompat kedua di udara meluncurkan ke atas.
+5. Jatuh dari tinggi: tidak kena damage; mendarat dari jatuh kencang memantul.
+6. `/slime` dan `/slime summon` (slime kecil muncul, cooldown 30 detik).
+7. Masuk biome panas (gurun): pemain terbakar.
+8. Mati saat HP habis: mengecil (ukuran seperempat, 5 HP) dan tetap hidup; mati lagi saat sudah mengecil = mati beneran; join ulang = kembali ke bentuk Slime biasa.
+9. Craft Slime Core dari 4 slime ball; cek creative tab "Slime" + ikon mod di Mods screen.
+
+Catatan desain: bentuk mengecil bertahan sampai join ulang (belum ada cara tumbuh kembali di dalam game). `living_is_jumping` (deteksi lompat kedua) dan ukuran di sisi client perlu verifikasi visual di HP — kalau double-jump tidak terpicu, kemungkinan deteksi input lompat di server tidak terbaca.
 
 ## 4. Fase implementasi
 
@@ -69,3 +85,4 @@ Pilih ras Slime saat join + ukuran player lebih kecil + kemampuan dasar slime (t
 - **Fase 3 — SELESAI (v1 lengkap).** Kemampuan dasar: `living_fall` (pemain Slime tidak kena fall damage — `Flow::Cancel`) + `living_jump_power` (power lompat ×1.5). `cargo test` 5/5, `check` PASS, `build` PASS → `slime_rpg.smod` 10.028 byte.
 - **Fase 4 — SELESAI.** Mengecil ganti mati + luncur: `living_death` (Slime yang belum mengecil tidak mati — batalkan kematian, heal ke 5, modifier permanen `slime_rpg:shrunk` di max health → max HP 5, ukuran jadi ×0.25; kalau sudah mengecil, mati beneran; join ulang mengembalikan bentuk Slime biasa) + `entity_tick_post` (lompat kedua di udara meluncurkan pemain ke atas vy=1.0, sekali sampai menyentuh tanah — hook `player_velocity` ternyata listen-only, jadi luncuran dilakukan lewat `entity_set_velocity` di tick hook). `cargo test` 6/6, `check` PASS, `build` PASS → `slime_rpg.smod` 12.009 byte.
 - **Fase 5 — SELESAI (8 power lengkap).** Sisa power: `living_speed` (gerak 20% lebih lambat) + mantul di `entity_tick_post` (mendarat setelah jatuh kencang vy<−0.8 → pantul ke atas 55% kecepatan jatuh, maks 1.2 — `bounce_restitution` ternyata block-scoped, jadi pantulan diimplementasi lewat pelacakan kecepatan/tanah per tick + `entity_set_velocity`) + biome panas di `entity_tick_post` (cek tiap 20 tick: `level_biome_at` + `level_biome_properties`, suhu ≥1.0 → terbakar 40 tick) + summon slime (`/slime summon` via `player_command`, cooldown 30 detik, `LevelRef::spawn_mob` + NBT Size 1 — spawn API terkonfirmasi ada; `/slime` info juga tersedia). `cargo test` 10/10, `check` PASS, `build` PASS → `slime_rpg.smod` 15.284 byte.
+- **Fase 6 — SELESAI.** Polish: item Slime Core (`data/slime_rpg/sunrise/item/slime_core.json`, template `minecraft:slime_ball`, rarity uncommon; model + lang + resep 4 slime ball + creative tab "Slime"), ikon mod `icon.png` (256×256, digambar programatik), README.md, LICENSE MIT, atribusi di README + `credits` manifest, manifest dilengkapi `license`/`license_url`/`homepage`. `cargo test` 10/10, `check` PASS, `build` PASS → `slime_rpg.smod` 21.493 byte.

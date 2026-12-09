@@ -3,6 +3,10 @@ name = "slime rpg"
 version = "0.1.0"
 description = "Remake Slime Origin Remastered (MIT) buat Starling: jadi Slime — lebih kecil, lompat lebih tinggi, tanpa fall damage."
 authors = ["Azaelve"]
+license = "MIT"
+license_url = "https://github.com/Azaelve/RPG-azael/blob/main/LICENSE"
+homepage = "https://github.com/Azaelve/RPG-azael"
+credits = "Terinspirasi Slime Origin Remastered (MIT) dan Slime Origin oleh totalelipse."
 # A native mod: Rust in src/, compiled by `cargo sunrise-mod build` against the game build [native] pins, beside data/ and assets/.
 side = "both"
 
