@@ -1,0 +1,11 @@
+{
+  "type": "minecraft:block",
+  "pools": [
+    {
+      "condition": { "type": "minecraft:survives_explosion" },
+      "entries": [{ "type": "minecraft:item", "name": "slime_rpg:glowing_amethyst" }],
+      "rolls": 1
+    }
+  ],
+  "random_sequence": "slime_rpg:blocks/glowing_amethyst"
+}
