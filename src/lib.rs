@@ -7,8 +7,9 @@
 //! Fase 2: ukuran setengah + max health setengah (modifier permanen).
 
 use mod_api::{
-    self, AttributeModifier, AttributeOperation, EntityRef, EntitySizeEvent, Host, Hooks,
-    Identifier, ModifierLifetime, PlayerLoggedInEvent, PlayerLoggedOutEvent, ServerHost, Text,
+    self, AttributeModifier, AttributeOperation, EntityRef, EntitySizeEvent, Flow, Host, Hooks,
+    Identifier, LivingFallEvent, LivingJumpPowerEvent, LoopContext, ModifierLifetime,
+    PlayerLoggedInEvent, PlayerLoggedOutEvent, ServerHost, Text,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -23,6 +24,8 @@ const MAX_HEALTH_ATTR: &str = "minecraft:max_health";
 const SLIME_SIZE: f32 = 0.5;
 /// Faktor ukuran pemain Slime yang mengecil (seperempat).
 const SHRUNK_SIZE: f32 = 0.25;
+/// Pengali lompat pemain Slime (1.5x lompat vanilla).
+const JUMP_POWER_MULT: f32 = 1.5;
 
 /// Status ras per pemain yang sedang online.
 ///
@@ -123,6 +126,15 @@ fn scale_size(size: [f32; 3], factor: f32) -> [f32; 3] {
     [size[0] * factor, size[1] * factor, size[2] * factor]
 }
 
+/// Lompat pemain Slime: power vanilla dikali [`JUMP_POWER_MULT`].
+fn jump_power(power: f32, is_slime: bool) -> f32 {
+    if is_slime {
+        power * JUMP_POWER_MULT
+    } else {
+        power
+    }
+}
+
 #[mod_api::sunrise_mod]
 impl Hooks for Mod {
     /// Pemain join: jadikan Slime (modifier permanen + daftar + sapa).
@@ -162,6 +174,22 @@ impl Hooks for Mod {
             }
         };
         *event.size = scale_size(*event.size, factor);
+    }
+
+    /// Jatuh: pemain Slime tidak kena fall damage.
+    fn living_fall(&self, _context: &dyn LoopContext, event: &mut LivingFallEvent<'_>) -> Flow {
+        if event.kind == "minecraft:player" && self.is_slime(event.entity) {
+            Flow::Cancel
+        } else {
+            Flow::Continue
+        }
+    }
+
+    /// Lompat: pemain Slime lompat lebih tinggi.
+    fn living_jump_power(&self, _context: &dyn LoopContext, event: &mut LivingJumpPowerEvent<'_>) {
+        if event.kind == "minecraft:player" && self.is_slime(event.entity) {
+            event.power = jump_power(event.power, true);
+        }
     }
 }
 
@@ -211,5 +239,11 @@ mod tests {
     fn marker_ids_parse() {
         assert!(Identifier::parse(SLIME_MARKER_ID).is_ok());
         assert!(Identifier::parse(SHRUNK_MARKER_ID).is_ok());
+    }
+
+    #[test]
+    fn jump_power_boosts_slimes_only() {
+        assert_eq!(jump_power(0.42, true), 0.42 * JUMP_POWER_MULT);
+        assert_eq!(jump_power(0.42, false), 0.42);
     }
 }
