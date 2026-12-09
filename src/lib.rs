@@ -7,13 +7,15 @@
 //! Fase 2: ukuran setengah + max health setengah (modifier permanen).
 
 use mod_api::{
-    self, AttributeModifier, AttributeOperation, EntityRef, EntitySizeEvent, EntityTickPostEvent,
-    Flow, Host, HostSide, Hooks, Identifier, LivingDeathEvent, LivingFallEvent,
-    LivingJumpPowerEvent, LoopContext, ModifierLifetime, PlayerLoggedInEvent, PlayerLoggedOutEvent,
-    ServerHost, Text,
+    self, AttributeModifier, AttributeOperation, Compound, EntityRef, EntitySizeEvent,
+    EntityTickPostEvent, Flow, Host, HostSide, Hooks, Identifier, JavaString, LivingDeathEvent,
+    LivingFallEvent, LivingJumpPowerEvent, LivingSpeedEvent, LoopContext, ModifierLifetime,
+    PlayerCommandEvent, PlayerLoggedInEvent, PlayerLoggedOutEvent, ServerHost, SpawnReason, Tag,
+    Text,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// Id modifier permanen penanda ras Slime di atribut `minecraft:max_health`.
 const SLIME_MARKER_ID: &str = "slime_rpg:slime";
@@ -31,6 +33,24 @@ const JUMP_POWER_MULT: f32 = 1.5;
 const LAUNCH_VELOCITY: f64 = 1.0;
 /// Health pemain Slime setelah mengecil ganti mati.
 const SHRUNK_HEALTH: f32 = 5.0;
+/// Pengali kecepatan gerak pemain Slime (20% lebih lambat).
+const SPEED_MULT: f32 = 0.8;
+/// Kecepatan jatuh minimum (blok/tick, negatif) yang memantul saat mendarat.
+const BOUNCE_MIN_FALL: f64 = -0.8;
+/// Pantulan: sebagian kecepatan jatuh dikembalikan ke atas.
+const BOUNCE_RESTITUTION: f64 = 0.55;
+/// Kecepatan pantul maksimum ke atas (blok/tick).
+const BOUNCE_MAX_VY: f64 = 1.2;
+/// Suhu biome minimal yang membakar Slime (>= 1.0, sesuai mod asli).
+const HOT_BIOME_TEMP: f32 = 1.0;
+/// Cek biome panas tiap N tick.
+const BIOME_CHECK_INTERVAL_TICKS: u64 = 20;
+/// Lama terbakar tiap kali dicek di biome panas (tick).
+const FIRE_TICKS: i32 = 40;
+/// Cooldown `/slime summon` (detik).
+const SUMMON_COOLDOWN: Duration = Duration::from_secs(30);
+/// Jenis entity yang dipanggil `/slime summon`.
+const SUMMON_KIND: &str = "minecraft:slime";
 
 /// Status ras per pemain yang sedang online.
 ///
@@ -51,6 +71,16 @@ struct Mod {
     was_jumping: Mutex<HashMap<u32, bool>>,
     /// Pemain yang sudah memakai luncuran udara sejak terakhir menyentuh tanah.
     air_jumped: Mutex<HashSet<u32>>,
+    /// Kecepatan vertikal pemain (tick sebelumnya), buat deteksi pantulan.
+    prev_vy: Mutex<HashMap<u32, f64>>,
+    /// Apakah pemain menyentuh tanah (tick sebelumnya).
+    prev_on_ground: Mutex<HashMap<u32, bool>>,
+    /// Penghitung tick (buat throttle cek biome panas).
+    tick: Mutex<u64>,
+    /// Pemain yang minta `/slime summon` (diproses tick berikutnya).
+    summon_requested: Mutex<HashSet<u32>>,
+    /// Waktu `/slime summon` terakhir per pemain (cooldown).
+    summon_cooldown: Mutex<HashMap<u32, Instant>>,
 }
 
 impl Mod {
@@ -69,6 +99,10 @@ impl Mod {
             self.shrunk.lock().unwrap().remove(&entity_id);
             self.was_jumping.lock().unwrap().remove(&entity_id);
             self.air_jumped.lock().unwrap().remove(&entity_id);
+            self.prev_vy.lock().unwrap().remove(&entity_id);
+            self.prev_on_ground.lock().unwrap().remove(&entity_id);
+            self.summon_requested.lock().unwrap().remove(&entity_id);
+            self.summon_cooldown.lock().unwrap().remove(&entity_id);
         }
         self.checked.lock().unwrap().clear();
     }
@@ -76,6 +110,15 @@ impl Mod {
     /// Apakah entity id ini pemain Slime?
     fn is_slime(&self, entity_id: u32) -> bool {
         self.slimes.lock().unwrap().contains(&entity_id)
+    }
+
+    /// UUID pemain dari entity id-nya.
+    fn uuid_of(&self, entity_id: u32) -> Option<u128> {
+        self.uuid_to_entity
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|(uuid, id)| (*id == entity_id).then_some(*uuid))
     }
 
     /// Faktor ukuran entity ini: 0.5 buat Slime, 0.25 buat yang mengecil,
@@ -168,6 +211,37 @@ fn reset_shrink(host: &mut dyn ServerHost, entity: EntityRef) {
     }
 }
 
+/// Kecepatan gerak pemain Slime: 20% lebih lambat.
+fn slowed_speed(speed: f32, is_slime: bool) -> f32 {
+    if is_slime {
+        speed * SPEED_MULT
+    } else {
+        speed
+    }
+}
+
+/// Kecepatan pantul ke atas dari kecepatan jatuh sebelumnya. None kalau
+/// jatuhnya terlalu pelan buat memantul.
+fn bounce_velocity(prev_vy: f64) -> Option<f64> {
+    if prev_vy < BOUNCE_MIN_FALL {
+        Some((-prev_vy * BOUNCE_RESTITUTION).min(BOUNCE_MAX_VY))
+    } else {
+        None
+    }
+}
+
+/// Apakah suhu biome ini membakar Slime (biome panas)?
+fn is_hot_biome(temperature: f32) -> bool {
+    temperature >= HOT_BIOME_TEMP
+}
+
+/// NBT buat slime yang dipanggil: ukuran 1 (kecil).
+fn summon_nbt() -> Compound {
+    let mut nbt = Compound::new();
+    nbt.insert(JavaString::from("Size"), Tag::Int(1));
+    nbt
+}
+
 #[mod_api::sunrise_mod]
 impl Hooks for Mod {
     /// Pemain join: jadikan Slime (modifier permanen + daftar + sapa).
@@ -226,6 +300,65 @@ impl Hooks for Mod {
         }
     }
 
+    /// Gerak: pemain Slime bergerak lebih lambat.
+    fn living_speed(&self, _context: &dyn LoopContext, event: &mut LivingSpeedEvent<'_>) {
+        if event.kind == "minecraft:player" && self.is_slime(event.entity) {
+            event.speed = slowed_speed(event.speed, true);
+        }
+    }
+
+    /// Perintah `/slime`: info ras, dan `/slime summon` buat memanggil slime.
+    fn player_command(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut PlayerCommandEvent<'_>,
+    ) -> Flow {
+        let cmd = event.command.trim();
+        if cmd != "slime" && !cmd.starts_with("slime ") {
+            return Flow::Continue;
+        }
+        let args = cmd.strip_prefix("slime").map(str::trim).unwrap_or("");
+        match args {
+            "" | "info" => {
+                event.replies.push(Text::literal(
+                    "Kamu adalah Slime (Slimecician): ukuran setengah, max HP 10, lompat lebih tinggi, tanpa fall damage, mantul, dan mengecil ganti mati. Perintah: /slime summon",
+                ));
+            }
+            "summon" => {
+                let Some(player) = host.player(event.player) else {
+                    return Flow::Cancel;
+                };
+                let entity_id = player.entity().id();
+                if !self.is_slime(entity_id) {
+                    event
+                        .replies
+                        .push(Text::literal("Kamu bukan Slime, jadi tidak bisa memanggil slime."));
+                    return Flow::Cancel;
+                }
+                let now = Instant::now();
+                if let Some(last) = self.summon_cooldown.lock().unwrap().get(&entity_id) {
+                    if let Some(remaining) = SUMMON_COOLDOWN.checked_sub(now.duration_since(*last))
+                    {
+                        event.replies.push(Text::literal(format!(
+                            "Tunggu {} detik lagi sebelum memanggil slime.",
+                            remaining.as_secs() + 1
+                        )));
+                        return Flow::Cancel;
+                    }
+                }
+                self.summon_cooldown.lock().unwrap().insert(entity_id, now);
+                self.summon_requested.lock().unwrap().insert(entity_id);
+                event.replies.push(Text::literal("Memanggil slime..."));
+            }
+            _ => {
+                event
+                    .replies
+                    .push(Text::literal("Perintah Slime: /slime info, /slime summon"));
+            }
+        }
+        Flow::Cancel
+    }
+
     /// Kematian: pemain Slime yang belum mengecil tidak mati — dia mengecil
     /// (ukuran seperempat, max HP 5) dan tetap hidup dengan 5 health.
     fn living_death(&self, host: &mut dyn ServerHost, event: &mut LivingDeathEvent<'_>) -> Flow {
@@ -269,12 +402,18 @@ impl Hooks for Mod {
         Flow::Cancel
     }
 
-    /// Tiap tick (server): luncuran udara pemain Slime — lompat kedua di
-    /// udara meluncurkan pemain ke atas, sekali sampai menyentuh tanah lagi.
+    /// Tiap tick (server): luncuran udara, pantulan, biome panas, dan summon
+    /// slime pemain Slime.
     fn entity_tick_post(&self, host: HostSide<'_>, event: &mut EntityTickPostEvent<'_>) {
         let HostSide::Server(host) = host else {
             return;
         };
+        let tick = {
+            let mut guard = self.tick.lock().unwrap();
+            *guard += 1;
+            *guard
+        };
+        let check_biome = tick % BIOME_CHECK_INTERVAL_TICKS == 0;
         for (index, entity_id) in event.entities.iter().enumerate() {
             let Some(kind) = event.kinds.get(index) else {
                 continue;
@@ -290,6 +429,7 @@ impl Hooks for Mod {
             };
             let jumping = living.is_jumping(&*host).unwrap_or(false);
             let on_ground = entity.on_ground(&*host).unwrap_or(true);
+            let vel = entity.velocity(&*host).unwrap_or([0.0, 0.0, 0.0]);
             let was_jumping = self
                 .was_jumping
                 .lock()
@@ -298,15 +438,83 @@ impl Hooks for Mod {
                 .copied()
                 .unwrap_or(false);
             let air_jumped = self.air_jumped.lock().unwrap().contains(entity_id);
+            let prev_vy = self
+                .prev_vy
+                .lock()
+                .unwrap()
+                .get(entity_id)
+                .copied()
+                .unwrap_or(0.0);
+            let was_on_ground = self
+                .prev_on_ground
+                .lock()
+                .unwrap()
+                .get(entity_id)
+                .copied()
+                .unwrap_or(true);
+
+            // Luncuran udara: lompat kedua di udara.
             if on_ground {
                 self.air_jumped.lock().unwrap().remove(entity_id);
             } else if should_launch(jumping, was_jumping, on_ground, air_jumped) {
-                if let Some(vel) = entity.velocity(&*host) {
-                    let _ = entity.set_velocity(&mut *host, [vel[0], LAUNCH_VELOCITY, vel[2]]);
-                }
+                let _ = entity.set_velocity(&mut *host, [vel[0], LAUNCH_VELOCITY, vel[2]]);
                 self.air_jumped.lock().unwrap().insert(*entity_id);
             }
+
+            // Pantulan: mendarat setelah jatuh kencang -> memantul ke atas.
+            if on_ground && !was_on_ground {
+                if let Some(bounce_vy) = bounce_velocity(prev_vy) {
+                    let _ = entity.set_velocity(&mut *host, [vel[0], bounce_vy, vel[2]]);
+                    let _ = entity.reset_fall_distance(&mut *host);
+                }
+            }
+
+            // Biome panas: terbakar selama di biome bersuhu >= 1.0.
+            if check_biome {
+                if let Some(level) = entity.level(&*host) {
+                    if let Some(block_pos) = entity.block_position(&*host) {
+                        if let Some(biome) = level.biome_at(&*host, block_pos) {
+                            if let Some(props) = level.biome_properties(&*host, &biome) {
+                                if is_hot_biome(props.temperature) {
+                                    let _ = entity.set_remaining_fire_ticks(&mut *host, FIRE_TICKS);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Summon slime (dari `/slime summon`).
+            if self.summon_requested.lock().unwrap().remove(entity_id) {
+                let pos = entity.position(&*host);
+                let level = entity.level(&*host);
+                let mut summoned = false;
+                if let (Some(pos), Some(level)) = (pos, level) {
+                    if let Some(slime) = level.spawn_mob(
+                        &mut *host,
+                        SUMMON_KIND,
+                        [pos[0], pos[1] + 1.0, pos[2]],
+                        SpawnReason::MobSummoned,
+                    ) {
+                        let _ = slime.merge_nbt(&mut *host, summon_nbt());
+                        summoned = true;
+                    }
+                }
+                if summoned {
+                    if let Some(uuid) = self.uuid_of(*entity_id) {
+                        if let Some(player) = host.player(uuid) {
+                            let _ = player.tell(
+                                &mut *host,
+                                Text::literal("Slime kecil dipanggil untuk membantumu!"),
+                            );
+                        }
+                    }
+                }
+            }
+
             self.was_jumping.lock().unwrap().insert(*entity_id, jumping);
+            self.prev_vy.lock().unwrap().insert(*entity_id, vel[1]);
+            self.prev_on_ground.lock().unwrap().insert(*entity_id, on_ground);
         }
     }
 }
@@ -377,5 +585,38 @@ mod tests {
         assert!(!should_launch(true, false, false, true));
         // Tidak menekan lompat: tidak.
         assert!(!should_launch(false, false, false, false));
+    }
+
+    #[test]
+    fn slowed_speed_applies_to_slimes_only() {
+        assert_eq!(slowed_speed(1.0, true), SPEED_MULT);
+        assert_eq!(slowed_speed(1.0, false), 1.0);
+    }
+
+    #[test]
+    fn bounce_needs_a_hard_fall() {
+        // Jatuh kencang: memantul, dibatasi maksimum.
+        assert_eq!(bounce_velocity(-1.0), Some(0.55));
+        assert_eq!(bounce_velocity(-3.0), Some(BOUNCE_MAX_VY));
+        // Jatuh pelan (lompat sendiri / turun 1 blok): tidak memantul.
+        assert_eq!(bounce_velocity(-0.5), None);
+        assert_eq!(bounce_velocity(0.0), None);
+    }
+
+    #[test]
+    fn hot_biome_threshold_is_one() {
+        assert!(is_hot_biome(1.0));
+        assert!(is_hot_biome(2.0));
+        assert!(!is_hot_biome(0.99));
+        assert!(!is_hot_biome(0.5));
+    }
+
+    #[test]
+    fn summon_nbt_is_size_one_slime() {
+        let nbt = summon_nbt();
+        assert!(matches!(
+            nbt.get(&JavaString::from("Size")),
+            Some(Tag::Int(1))
+        ));
     }
 }
