@@ -30,7 +30,7 @@ Proyek: `/root/slime-rpg` di Zennith. Mod id: `slime_rpg`. Target: Starling 0.9.
 
 | Fitur asli | Hook / API Sunrise | Status |
 |---|---|---|
-| Pilih ras saat join | `player_logged_in` (server, sekali per join) | Bisa — hook ada |
+| Pilih ras saat join | `player_logged_in` (server, sekali per join) | Bisa — hook ada, TAPI hanya untuk network players (lihat §8 bug single-player). Fallback: `player_tick_post` + `entity_tick_post` (bootstrap saat pertama kali pemain terlihat di tick server) — diperbaiki di v0.1.1 |
 | Ukuran lebih kecil | `entity_size` v2 (collect; ubah width/height/eye height, fire tiap tick buat player) | Bisa — diimplementasi Fase 2 (×0.5, ×0.25 saat mengecil) |
 | Max health setengah (saat mengecil) | Attribute modifier (`item_attribute_modifier` / atribut `minecraft:scale` & max health) | Bisa — `living_add_attribute_modifier` permanen di `minecraft:max_health` (Fase 2 & 4) |
 | Tanpa fall damage | `living_fall` (cancel; ubah distance & damage multiplier) | Bisa — diimplementasi Fase 3 (`Flow::Cancel`) |
@@ -57,6 +57,20 @@ Mod ini baru lolos `check`/`build` + unit test di server — belum pernah jalan 
 9. Craft Slime Core dari 4 slime ball; cek creative tab "Slime" + ikon mod di Mods screen.
 
 Catatan desain: bentuk mengecil bertahan sampai join ulang (belum ada cara tumbuh kembali di dalam game). `living_is_jumping` (deteksi lompat kedua) dan ukuran di sisi client perlu verifikasi visual di HP — kalau double-jump tidak terpicu, kemungkinan deteksi input lompat di server tidak terbaca.
+
+## 8b. BUG: ras tidak nempel di single-player (laporan user 2026-12-09, diperbaiki di v0.1.1)
+
+Bukti tes Starling 0.9.1 di HP: (1) TIDAK ada sapaan saat join, (2) native SUDAH di-compile, (3) mod SUDAH aktif, (4) health bar masih 10 hati (harusnya 5).
+
+Root cause (terverifikasi dari SDK, bukan tebakan): `player_logged_in` hanya fire untuk **network players** — catatan SDK (`sunrise-mod-vocab/src/hooks/notes.rs`): login/logout "come in pairs for network players". Local player di single-player tidak pernah melewati login jaringan, jadi hook itu tidak pernah fire buat dia; marker ras tidak pernah dipasang dan semua efek mati. `entity_tick_post` juga tidak bisa jadi penyelamat sendirian: kode lama nge-skip entity yang belum terdaftar sebagai Slime.
+
+Perbaikan (v0.1.1):
+- `player_tick_post` (server): tiap tick, pemain yang belum terdaftar di-bootstrap — pasang marker max-health permanen, reset mengecil, daftarkan, kirim sapaan. Hook ini fire tiap tick untuk tiap pemain di server, termasuk local player di integrated server, dengan state pemain acting. Idempotent: sekali terdaftar, tick berikutnya dilewati, jadi sapaan tidak spam.
+- `entity_tick_post` (server): bootstrap yang sama buat entity pemain yang belum terdaftar — jaring pengaman kedua.
+- `entity_size`: hasil cek marker yang negatif sekarang kedaluwarsa setelah 5 detik lalu dicek ulang. Sebelumnya hasil negatif di-cache selamanya per sesi — kalau client sempat mengecek sebelum sinkronisasi atribut dari server sampai, ukuran pemain selamanya tidak mengecil di sisi client.
+- `player_logged_in` tetap dipakai buat multiplayer/server (network players).
+
+Verifikasi baru di HP (v0.1.1): join world → sapaan "Selamat datang, <nama>! Kamu adalah Slime (Slimecician)." muncul di chat; health bar jadi 5 hati; pemain terlihat setengah ukuran (orang ketiga). Kalau sapaan muncul tapi HP tetap 10 hati, berarti `tell` jalan tapi modifier gagal — laporkan. Kalau sapaan tidak muncul sama sekali, berarti kedua hook tick juga tidak melihat local player — laporkan.
 
 ## 4. Fase implementasi
 
@@ -86,3 +100,4 @@ Pilih ras Slime saat join + ukuran player lebih kecil + kemampuan dasar slime (t
 - **Fase 4 — SELESAI.** Mengecil ganti mati + luncur: `living_death` (Slime yang belum mengecil tidak mati — batalkan kematian, heal ke 5, modifier permanen `slime_rpg:shrunk` di max health → max HP 5, ukuran jadi ×0.25; kalau sudah mengecil, mati beneran; join ulang mengembalikan bentuk Slime biasa) + `entity_tick_post` (lompat kedua di udara meluncurkan pemain ke atas vy=1.0, sekali sampai menyentuh tanah — hook `player_velocity` ternyata listen-only, jadi luncuran dilakukan lewat `entity_set_velocity` di tick hook). `cargo test` 6/6, `check` PASS, `build` PASS → `slime_rpg.smod` 12.009 byte.
 - **Fase 5 — SELESAI (8 power lengkap).** Sisa power: `living_speed` (gerak 20% lebih lambat) + mantul di `entity_tick_post` (mendarat setelah jatuh kencang vy<−0.8 → pantul ke atas 55% kecepatan jatuh, maks 1.2 — `bounce_restitution` ternyata block-scoped, jadi pantulan diimplementasi lewat pelacakan kecepatan/tanah per tick + `entity_set_velocity`) + biome panas di `entity_tick_post` (cek tiap 20 tick: `level_biome_at` + `level_biome_properties`, suhu ≥1.0 → terbakar 40 tick) + summon slime (`/slime summon` via `player_command`, cooldown 30 detik, `LevelRef::spawn_mob` + NBT Size 1 — spawn API terkonfirmasi ada; `/slime` info juga tersedia). `cargo test` 10/10, `check` PASS, `build` PASS → `slime_rpg.smod` 15.284 byte.
 - **Fase 6 — SELESAI.** Polish: item Slime Core (`data/slime_rpg/sunrise/item/slime_core.json`, template `minecraft:slime_ball`, rarity uncommon; model + lang + resep 4 slime ball + creative tab "Slime"), ikon mod `icon.png` (256×256, digambar programatik), README.md, LICENSE MIT, atribusi di README + `credits` manifest, manifest dilengkapi `license`/`license_url`/`homepage`. `cargo test` 10/10, `check` PASS, `build` PASS → `slime_rpg.smod` 21.493 byte.
+- **v0.1.1 — FIX single-player (2026-12-09).** Laporan user: tidak ada sapaan saat join, HP tetap 10 hati, padahal mod aktif + native sudah di-compile. Root cause: `player_logged_in` hanya untuk network players (catatan SDK), jadi local player di single-player tidak pernah dapat ras. Perbaikan: bootstrap ras lewat `player_tick_post` (server) + `entity_tick_post` sebagai jaring pengaman; cache negatif cek marker di `entity_size` sekarang kedaluwarsa 5 detik. Lihat §8b. Release v0.1.0 sudah dibuat; v0.1.1 menyusul setelah tes ulang.

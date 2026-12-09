@@ -10,8 +10,8 @@ use mod_api::{
     self, AttributeModifier, AttributeOperation, Compound, EntityRef, EntitySizeEvent,
     EntityTickPostEvent, Flow, Host, HostSide, Hooks, Identifier, JavaString, LivingDeathEvent,
     LivingFallEvent, LivingJumpPowerEvent, LivingSpeedEvent, LoopContext, ModifierLifetime,
-    PlayerCommandEvent, PlayerLoggedInEvent, PlayerLoggedOutEvent, ServerHost, SpawnReason, Tag,
-    Text,
+    PlayerCommandEvent, PlayerLoggedInEvent, PlayerLoggedOutEvent, PlayerRef, PlayerTickPostEvent,
+    ServerHost, SpawnReason, Tag, Text,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -49,6 +49,12 @@ const BIOME_CHECK_INTERVAL_TICKS: u64 = 20;
 const FIRE_TICKS: i32 = 40;
 /// Cooldown `/slime summon` (detik).
 const SUMMON_COOLDOWN: Duration = Duration::from_secs(30);
+/// Jeda sebelum entity yang dicek dan bukan Slime dicek ulang marker-nya.
+/// Marker bisa muncul belakangan: dipasang server di tick pertama,
+/// sementara client sudah sempat mengecek sebelum sinkronisasi atribut
+/// sampai. Tanpa jeda kedaluwarsa ini, client bisa selamanya menganggap
+/// pemain bukan Slime.
+const MARKER_RECHECK: Duration = Duration::from_secs(5);
 /// Jenis entity yang dipanggil `/slime summon`.
 const SUMMON_KIND: &str = "minecraft:slime";
 
@@ -64,9 +70,13 @@ struct Mod {
     shrunk: Mutex<HashSet<u32>>,
     /// UUID pemain -> entity id, buat cleanup saat logout.
     uuid_to_entity: Mutex<HashMap<u128, u32>>,
-    /// Entity id yang sudah dicek marker-nya dan BUKAN Slime (biar cek mahal
-    /// lewat `Host` cuma sekali per entity per sesi).
-    checked: Mutex<HashSet<u32>>,
+    /// Entity id yang sudah dicek marker-nya dan BUKAN Slime, beserta waktu
+    /// ceknya. Hasil negatif kedaluwarsa setelah [`MARKER_RECHECK`] lalu
+    /// dicek ulang — marker bisa muncul belakangan, mis. dipasang server di
+    /// tick pertama sementara client sudah mengecek sebelum sinkronisasi
+    /// atribut sampai. Tanpa kedaluwarsa, client bisa selamanya menganggap
+    /// pemain bukan Slime.
+    checked: Mutex<HashMap<u32, Instant>>,
     /// Apakah pemain sedang menahan tombol lompat (tick sebelumnya).
     was_jumping: Mutex<HashMap<u32, bool>>,
     /// Pemain yang sudah memakai luncuran udara sejak terakhir menyentuh tanah.
@@ -132,6 +142,23 @@ impl Mod {
             None
         }
     }
+
+    /// Pasang ras Slime ke pemain yang belum terdaftar (bootstrap).
+    /// Dipakai `player_tick_post` dan `entity_tick_post` di sisi server.
+    /// Mengembalikan true kalau pemain baru saja didaftarkan.
+    fn bootstrap_slime(&self, host: &mut dyn ServerHost, player: PlayerRef) -> bool {
+        let entity = player.entity();
+        let entity_id = entity.id();
+        if self.is_slime(entity_id) {
+            return false;
+        }
+        ensure_slime_health(host, entity);
+        reset_shrink(host, entity);
+        self.register_slime(player.uuid(), entity_id);
+        let name = player.profile(&*host).map(|profile| profile.name);
+        let _ = player.tell(host, Text::literal(bootstrap_greeting(name.as_deref())));
+        true
+    }
 }
 
 /// Apakah entity ini punya marker Slime (modifier permanen di max health)?
@@ -172,6 +199,20 @@ fn ensure_slime_health(host: &mut dyn ServerHost, entity: EntityRef) {
                 let _ = living.set_health(&mut *host, max);
             }
         }
+    }
+}
+
+/// Apakah hasil cek marker yang negatif sudah kedaluwarsa dan perlu dicek
+/// ulang (lihat [`MARKER_RECHECK`]).
+fn marker_check_expired(checked_at: Instant, now: Instant) -> bool {
+    now.duration_since(checked_at) >= MARKER_RECHECK
+}
+
+/// Pesan sapaan saat ras Slime dipasang: pakai nama kalau diketahui.
+fn bootstrap_greeting(name: Option<&str>) -> String {
+    match name {
+        Some(name) => greeting(name),
+        None => "Kamu adalah Slime (Slimecician).".to_string(),
     }
 }
 
@@ -260,6 +301,25 @@ impl Hooks for Mod {
         self.unregister_slime(event.player);
     }
 
+    /// Tiap tick pemain (server): pasang ras Slime ke pemain yang belum
+    /// terdaftar — jalur utama di single-player.
+    ///
+    /// `player_logged_in` tidak fire untuk local player di single-player
+    /// (hook itu berpasangan untuk network players, lihat catatan SDK di
+    /// `sunrise-mod-vocab/src/hooks/notes.rs`), jadi tanpa ini ras tidak
+    /// pernah dipasang dan semua efek mati: tidak ada sapaan, max HP tetap
+    /// 20. Hook ini fire tiap tick untuk tiap pemain di server, termasuk
+    /// local player di integrated server, dengan state pemain sedang
+    /// acting — jadi modifier max-health dan sapaan bisa langsung dipakai.
+    /// Sekali terdaftar, tick berikutnya langsung dilewati (`is_slime`),
+    /// jadi sapaan tidak spam.
+    fn player_tick_post(&self, host: HostSide<'_>, event: &mut PlayerTickPostEvent) {
+        let HostSide::Server(host) = host else {
+            return;
+        };
+        self.bootstrap_slime(host, event.player);
+    }
+
     /// Ukuran entity dihitung: pemain Slime jadi setengah (atau seperempat
     /// kalau mengecil). Entity lain tidak disentuh.
     fn entity_size(&self, host: &dyn Host, event: &mut EntitySizeEvent<'_>) {
@@ -268,15 +328,26 @@ impl Hooks for Mod {
             Some(factor) => factor,
             None => {
                 // Belum terdaftar (mis. client yang tidak melihat login):
-                // cek marker permanen lewat game, sekali per entity.
-                if self.checked.lock().unwrap().contains(&entity_id) {
-                    return;
+                // cek marker permanen lewat game. Hasil negatif di-cache
+                // sebentar saja lalu dicek ulang — marker bisa muncul
+                // belakangan (dipasang server di tick pertama, sinkronisasi
+                // atribut ke client butuh waktu); tanpa kedaluwarsa, client
+                // bisa selamanya menganggap pemain bukan Slime.
+                let now = Instant::now();
+                {
+                    let mut checked = self.checked.lock().unwrap();
+                    if let Some(when) = checked.get(&entity_id) {
+                        if !marker_check_expired(*when, now) {
+                            return;
+                        }
+                    }
+                    checked.remove(&entity_id);
                 }
                 if has_slime_marker(host, event.entity) {
                     self.slimes.lock().unwrap().insert(entity_id);
                     SLIME_SIZE
                 } else {
-                    self.checked.lock().unwrap().insert(entity_id);
+                    self.checked.lock().unwrap().insert(entity_id, now);
                     return;
                 }
             }
@@ -418,12 +489,28 @@ impl Hooks for Mod {
             let Some(kind) = event.kinds.get(index) else {
                 continue;
             };
-            if *kind != "minecraft:player" || !self.is_slime(*entity_id) {
+            if *kind != "minecraft:player" {
                 continue;
             }
             let Some(entity) = host.entity(*entity_id) else {
                 continue;
             };
+            // Bootstrap: pemain yang belum terdaftar sebagai Slime (jalur
+            // kedua di single-player, selain `player_tick_post` — jaring
+            // pengaman kalau salah satu hook tidak melihat local player).
+            // Sekali terdaftar, tick berikutnya langsung lanjut ke logika
+            // biasa di bawah; kalau bootstrap gagal (pemain belum siap),
+            // dicoba lagi tick depan.
+            if !self.is_slime(*entity_id) {
+                if let Some(uuid) = entity.uuid(&mut *host) {
+                    if let Some(player) = host.player(uuid) {
+                        self.bootstrap_slime(host, player);
+                    }
+                }
+                if !self.is_slime(*entity_id) {
+                    continue;
+                }
+            }
             let Some(living) = host.living(entity) else {
                 continue;
             };
@@ -534,6 +621,29 @@ mod tests {
             super::greeting("Alex"),
             "Selamat datang, Alex! Kamu adalah Slime (Slimecician)."
         );
+    }
+
+    #[test]
+    fn bootstrap_greeting_uses_name_when_known() {
+        assert_eq!(
+            bootstrap_greeting(Some("Alex")),
+            "Selamat datang, Alex! Kamu adalah Slime (Slimecician)."
+        );
+        assert_eq!(bootstrap_greeting(None), "Kamu adalah Slime (Slimecician).");
+    }
+
+    #[test]
+    fn marker_negative_cache_expires() {
+        let at = Instant::now();
+        // Baru dicek: belum kedaluwarsa.
+        assert!(!marker_check_expired(at, at));
+        assert!(!marker_check_expired(at, at + Duration::from_secs(4)));
+        // Lewat jeda: harus dicek ulang.
+        assert!(marker_check_expired(at, at + MARKER_RECHECK));
+        assert!(marker_check_expired(
+            at,
+            at + MARKER_RECHECK + Duration::from_secs(1)
+        ));
     }
 
     #[test]
