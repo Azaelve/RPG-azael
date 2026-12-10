@@ -1,6 +1,6 @@
 id = "slime_rpg"
 name = "slime rpg"
-version = "0.1.1"
+version = "0.1.2"
 description = "Remake Slime Origin Remastered (MIT) buat Starling: jadi Slime — lebih kecil, lompat lebih tinggi, tanpa fall damage."
 authors = ["Azaelve"]
 license = "MIT"
@@ -12,4 +12,4 @@ side = "both"
 
 [native]
 game = "26.3"
-sunrise = "94256510f74e6843754e0a93fd9e4da7e45b1056"
+sunrise = "8eb271b31629aa7941618596b70ca93fc576fcb5"

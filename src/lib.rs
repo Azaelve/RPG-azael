@@ -5,15 +5,23 @@
 //!
 //! Fase 1: native + pilih ras Slime saat join.
 //! Fase 2: ukuran setengah + max health setengah (modifier permanen).
+//!
+//! v0.1.2: ditulis ulang lawan API asli Starling 0.9.1 (commit 8eb271b3).
+//! Bedanya dari SDK nightly-2026-11-20: `EntityTickPostEvent` per-entity
+//! (bukan batch), velocity jadi `delta_movement`/`set_delta_movement`
+//! (+ `sync_velocity` supaya client pemain ikut merasakan luncuran),
+//! baca modifier lewat visitor `visit_attribute_modifiers`, dan
+//! `PlayerCommandEvent` butuh 2 lifetime (`<'_, '_>`).
 
 use mod_api::{
-    self, AttributeModifier, AttributeOperation, Compound, EntityRef, EntitySizeEvent,
-    EntityTickPostEvent, Flow, Host, HostSide, Hooks, Identifier, JavaString, LivingDeathEvent,
-    LivingFallEvent, LivingJumpPowerEvent, LivingSpeedEvent, LoopContext, ModifierLifetime,
-    PlayerCommandEvent, PlayerLoggedInEvent, PlayerLoggedOutEvent, PlayerRef, PlayerTickPostEvent,
-    ServerHost, SpawnReason, Tag, Text,
+    self, AttributeModifier, AttributeModifierView, AttributeOperation, Compound, EntityRef,
+    EntitySizeEvent, EntityTickPostEvent, Flow, Host, HostSide, Hooks, Identifier, JavaString,
+    LivingDeathEvent, LivingFallEvent, LivingJumpPowerEvent, LivingSpeedEvent, LoopContext,
+    ModifierLifetime, PlayerCommandEvent, PlayerLoggedInEvent, PlayerLoggedOutEvent, PlayerRef,
+    PlayerTickPostEvent, ServerHost, SpawnReason, Tag, Text,
 };
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -85,7 +93,7 @@ struct Mod {
     prev_vy: Mutex<HashMap<u32, f64>>,
     /// Apakah pemain menyentuh tanah (tick sebelumnya).
     prev_on_ground: Mutex<HashMap<u32, bool>>,
-    /// Penghitung tick (buat throttle cek biome panas).
+    /// Penghitung tick pemain (buat throttle cek biome panas).
     tick: Mutex<u64>,
     /// Pemain yang minta `/slime summon` (diproses tick berikutnya).
     summon_requested: Mutex<HashSet<u32>>,
@@ -155,26 +163,145 @@ impl Mod {
         ensure_slime_health(host, entity);
         reset_shrink(host, entity);
         self.register_slime(player.uuid(), entity_id);
-        let name = player.profile(&*host).map(|profile| profile.name);
+        // Di Starling 0.9.1 `GameProfile` meminjam dari host (`name: &str`),
+        // jadi salin dulu ke String sebelum `tell` meminjam host lagi.
+        let name: Option<String> = player.profile(&*host).map(|profile| profile.name.to_string());
         let _ = player.tell(host, Text::literal(bootstrap_greeting(name.as_deref())));
         true
+    }
+
+    /// Logika tiap tick buat satu pemain Slime (server): luncuran udara,
+    /// pantulan, biome panas, dan summon slime. Dipanggil `player_tick_post`.
+    fn player_tick_logic(
+        &self,
+        host: &mut dyn ServerHost,
+        entity: EntityRef,
+        entity_id: u32,
+        check_biome: bool,
+    ) {
+        let Some(living) = host.living(entity) else {
+            return;
+        };
+        let jumping = living.is_jumping(&*host).unwrap_or(false);
+        let on_ground = entity.on_ground(&*host).unwrap_or(true);
+        let vel = entity.delta_movement(&*host).unwrap_or([0.0, 0.0, 0.0]);
+        let was_jumping = self
+            .was_jumping
+            .lock()
+            .unwrap()
+            .get(&entity_id)
+            .copied()
+            .unwrap_or(false);
+        let air_jumped = self.air_jumped.lock().unwrap().contains(&entity_id);
+        let prev_vy = self
+            .prev_vy
+            .lock()
+            .unwrap()
+            .get(&entity_id)
+            .copied()
+            .unwrap_or(0.0);
+        let was_on_ground = self
+            .prev_on_ground
+            .lock()
+            .unwrap()
+            .get(&entity_id)
+            .copied()
+            .unwrap_or(true);
+
+        // Luncuran udara: lompat kedua di udara.
+        if on_ground {
+            self.air_jumped.lock().unwrap().remove(&entity_id);
+        } else if should_launch(jumping, was_jumping, on_ground, air_jumped) {
+            let _ = entity.set_delta_movement(&mut *host, [vel[0], LAUNCH_VELOCITY, vel[2]]);
+            // Tanpa ini client pemain tidak merasakan luncurannya: server
+            // cuma mengubah velocity salinan server.
+            let _ = entity.sync_velocity(&mut *host);
+            self.air_jumped.lock().unwrap().insert(entity_id);
+        }
+
+        // Pantulan: mendarat setelah jatuh kencang -> memantul ke atas.
+        if on_ground && !was_on_ground {
+            if let Some(bounce_vy) = bounce_velocity(prev_vy) {
+                let _ = entity.set_delta_movement(&mut *host, [vel[0], bounce_vy, vel[2]]);
+                let _ = entity.sync_velocity(&mut *host);
+                let _ = entity.reset_fall_distance(&mut *host);
+            }
+        }
+
+        // Biome panas: terbakar selama di biome bersuhu >= 1.0.
+        if check_biome {
+            if let Some(level) = entity.level(&*host) {
+                if let Some(block_pos) = entity.block_position(&*host) {
+                    if let Some(biome) = level.biome_at(&*host, block_pos) {
+                        if let Some(props) = level.biome_properties(&*host, &biome) {
+                            if is_hot_biome(props.temperature) {
+                                let _ = entity.set_remaining_fire_ticks(&mut *host, FIRE_TICKS);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Summon slime (dari `/slime summon`).
+        if self.summon_requested.lock().unwrap().remove(&entity_id) {
+            let pos = entity.position(&*host);
+            let level = entity.level(&*host);
+            let mut summoned = false;
+            if let (Some(pos), Some(level)) = (pos, level) {
+                if let Some(slime) = level.spawn_mob(
+                    &mut *host,
+                    SUMMON_KIND,
+                    [pos[0], pos[1] + 1.0, pos[2]],
+                    SpawnReason::MobSummoned,
+                ) {
+                    let _ = slime.merge_nbt(&mut *host, summon_nbt());
+                    summoned = true;
+                }
+            }
+            if summoned {
+                if let Some(uuid) = self.uuid_of(entity_id) {
+                    if let Some(player) = host.player(uuid) {
+                        let _ = player.tell(
+                            &mut *host,
+                            Text::literal("Slime kecil dipanggil untuk membantumu!"),
+                        );
+                    }
+                }
+            }
+        }
+
+        self.was_jumping.lock().unwrap().insert(entity_id, jumping);
+        self.prev_vy.lock().unwrap().insert(entity_id, vel[1]);
+        self.prev_on_ground.lock().unwrap().insert(entity_id, on_ground);
     }
 }
 
 /// Apakah entity ini punya marker Slime (modifier permanen di max health)?
 /// Dipakai hook yang punya `Host` buat mengenali Slime tanpa daftar lokal —
 /// penting di client, yang tidak pernah melihat `player_logged_in`.
+///
+/// Di Starling 0.9.1 tidak ada lagi `LivingRef::attribute_modifiers`
+/// (yang mengembalikan `Vec`); sebagai gantinya visitor
+/// `visit_attribute_modifiers` yang memanggil closure per modifier.
 fn has_slime_marker(host: &dyn Host, entity: EntityRef) -> bool {
     let Some(living) = host.living(entity) else {
         return false;
     };
-    let Some(modifiers) = living.attribute_modifiers(host, MAX_HEALTH_ATTR) else {
-        return false;
-    };
-    let Ok(marker) = Identifier::parse(SLIME_MARKER_ID) else {
-        return false;
-    };
-    modifiers.iter().any(|m| m.id == marker)
+    let mut found = false;
+    let _ = living.visit_attribute_modifiers(
+        host,
+        MAX_HEALTH_ATTR,
+        &mut |m: AttributeModifierView<'_>| {
+            if m.id == SLIME_MARKER_ID {
+                found = true;
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        },
+    );
+    found
 }
 
 /// Pastikan pemain punya modifier max-health Slime (permanen, tersimpan
@@ -302,7 +429,8 @@ impl Hooks for Mod {
     }
 
     /// Tiap tick pemain (server): pasang ras Slime ke pemain yang belum
-    /// terdaftar — jalur utama di single-player.
+    /// terdaftar — jalur utama di single-player — lalu jalankan logika
+    /// per-tick pemain (luncuran udara, pantulan, biome panas, summon).
     ///
     /// `player_logged_in` tidak fire untuk local player di single-player
     /// (hook itu berpasangan untuk network players, lihat catatan SDK di
@@ -313,11 +441,55 @@ impl Hooks for Mod {
     /// acting — jadi modifier max-health dan sapaan bisa langsung dipakai.
     /// Sekali terdaftar, tick berikutnya langsung dilewati (`is_slime`),
     /// jadi sapaan tidak spam.
+    ///
+    /// Di Starling 0.9.1 `entity_tick_post` jadi per-entity (bukan batch),
+    /// jadi logika per-tick pemain pindah ke sini — hook ini memang fire
+    /// sekali per pemain per tick, jadi throttle biome (`tick % 20`) tetap
+    /// tepat; `entity_tick_post` tinggal jadi jaring pengaman bootstrap.
     fn player_tick_post(&self, host: HostSide<'_>, event: &mut PlayerTickPostEvent) {
         let HostSide::Server(host) = host else {
             return;
         };
+        let entity = event.player.entity();
+        let entity_id = entity.id();
         self.bootstrap_slime(host, event.player);
+        if !self.is_slime(entity_id) {
+            return;
+        }
+        let tick = {
+            let mut guard = self.tick.lock().unwrap();
+            *guard += 1;
+            *guard
+        };
+        let check_biome = tick % BIOME_CHECK_INTERVAL_TICKS == 0;
+        self.player_tick_logic(host, entity, entity_id, check_biome);
+    }
+
+    /// Tiap tick satu entity (server): jaring pengaman bootstrap — pemain
+    /// yang belum terdaftar sebagai Slime didaftarkan di sini kalau
+    /// `player_tick_post` tidak melihatnya.
+    ///
+    /// Di Starling 0.9.1 hook ini per-entity (`dimension`, `entity`,
+    /// `kind`), bukan batch (`entities`/`kinds`) seperti di SDK nightly.
+    fn entity_tick_post(&self, host: HostSide<'_>, event: &mut EntityTickPostEvent<'_>) {
+        let HostSide::Server(host) = host else {
+            return;
+        };
+        if event.kind != "minecraft:player" {
+            return;
+        }
+        let entity_id = event.entity;
+        if self.is_slime(entity_id) {
+            return;
+        }
+        let Some(entity) = host.entity(entity_id) else {
+            return;
+        };
+        if let Some(uuid) = entity.uuid(&mut *host) {
+            if let Some(player) = host.player(uuid) {
+                self.bootstrap_slime(host, player);
+            }
+        }
     }
 
     /// Ukuran entity dihitung: pemain Slime jadi setengah (atau seperempat
@@ -379,10 +551,14 @@ impl Hooks for Mod {
     }
 
     /// Perintah `/slime`: info ras, dan `/slime summon` buat memanggil slime.
+    ///
+    /// Di Starling 0.9.1 event ini butuh 2 lifetime (`<'_, '_>`) karena
+    /// `replies` sekarang `HookList` (bukan `Vec<Text>`); `push`-nya
+    /// mengembalikan `Result`, jadi pakai `let _ =`.
     fn player_command(
         &self,
         host: &mut dyn ServerHost,
-        event: &mut PlayerCommandEvent<'_>,
+        event: &mut PlayerCommandEvent<'_, '_>,
     ) -> Flow {
         let cmd = event.command.trim();
         if cmd != "slime" && !cmd.starts_with("slime ") {
@@ -391,7 +567,7 @@ impl Hooks for Mod {
         let args = cmd.strip_prefix("slime").map(str::trim).unwrap_or("");
         match args {
             "" | "info" => {
-                event.replies.push(Text::literal(
+                let _ = event.replies.push(Text::literal(
                     "Kamu adalah Slime (Slimecician): ukuran setengah, max HP 10, lompat lebih tinggi, tanpa fall damage, mantul, dan mengecil ganti mati. Perintah: /slime summon",
                 ));
             }
@@ -401,7 +577,7 @@ impl Hooks for Mod {
                 };
                 let entity_id = player.entity().id();
                 if !self.is_slime(entity_id) {
-                    event
+                    let _ = event
                         .replies
                         .push(Text::literal("Kamu bukan Slime, jadi tidak bisa memanggil slime."));
                     return Flow::Cancel;
@@ -410,7 +586,7 @@ impl Hooks for Mod {
                 if let Some(last) = self.summon_cooldown.lock().unwrap().get(&entity_id) {
                     if let Some(remaining) = SUMMON_COOLDOWN.checked_sub(now.duration_since(*last))
                     {
-                        event.replies.push(Text::literal(format!(
+                        let _ = event.replies.push(Text::literal(format!(
                             "Tunggu {} detik lagi sebelum memanggil slime.",
                             remaining.as_secs() + 1
                         )));
@@ -419,10 +595,10 @@ impl Hooks for Mod {
                 }
                 self.summon_cooldown.lock().unwrap().insert(entity_id, now);
                 self.summon_requested.lock().unwrap().insert(entity_id);
-                event.replies.push(Text::literal("Memanggil slime..."));
+                let _ = event.replies.push(Text::literal("Memanggil slime..."));
             }
             _ => {
-                event
+                let _ = event
                     .replies
                     .push(Text::literal("Perintah Slime: /slime info, /slime summon"));
             }
@@ -471,138 +647,6 @@ impl Hooks for Mod {
             }
         }
         Flow::Cancel
-    }
-
-    /// Tiap tick (server): luncuran udara, pantulan, biome panas, dan summon
-    /// slime pemain Slime.
-    fn entity_tick_post(&self, host: HostSide<'_>, event: &mut EntityTickPostEvent<'_>) {
-        let HostSide::Server(host) = host else {
-            return;
-        };
-        let tick = {
-            let mut guard = self.tick.lock().unwrap();
-            *guard += 1;
-            *guard
-        };
-        let check_biome = tick % BIOME_CHECK_INTERVAL_TICKS == 0;
-        for (index, entity_id) in event.entities.iter().enumerate() {
-            let Some(kind) = event.kinds.get(index) else {
-                continue;
-            };
-            if *kind != "minecraft:player" {
-                continue;
-            }
-            let Some(entity) = host.entity(*entity_id) else {
-                continue;
-            };
-            // Bootstrap: pemain yang belum terdaftar sebagai Slime (jalur
-            // kedua di single-player, selain `player_tick_post` — jaring
-            // pengaman kalau salah satu hook tidak melihat local player).
-            // Sekali terdaftar, tick berikutnya langsung lanjut ke logika
-            // biasa di bawah; kalau bootstrap gagal (pemain belum siap),
-            // dicoba lagi tick depan.
-            if !self.is_slime(*entity_id) {
-                if let Some(uuid) = entity.uuid(&mut *host) {
-                    if let Some(player) = host.player(uuid) {
-                        self.bootstrap_slime(host, player);
-                    }
-                }
-                if !self.is_slime(*entity_id) {
-                    continue;
-                }
-            }
-            let Some(living) = host.living(entity) else {
-                continue;
-            };
-            let jumping = living.is_jumping(&*host).unwrap_or(false);
-            let on_ground = entity.on_ground(&*host).unwrap_or(true);
-            let vel = entity.velocity(&*host).unwrap_or([0.0, 0.0, 0.0]);
-            let was_jumping = self
-                .was_jumping
-                .lock()
-                .unwrap()
-                .get(entity_id)
-                .copied()
-                .unwrap_or(false);
-            let air_jumped = self.air_jumped.lock().unwrap().contains(entity_id);
-            let prev_vy = self
-                .prev_vy
-                .lock()
-                .unwrap()
-                .get(entity_id)
-                .copied()
-                .unwrap_or(0.0);
-            let was_on_ground = self
-                .prev_on_ground
-                .lock()
-                .unwrap()
-                .get(entity_id)
-                .copied()
-                .unwrap_or(true);
-
-            // Luncuran udara: lompat kedua di udara.
-            if on_ground {
-                self.air_jumped.lock().unwrap().remove(entity_id);
-            } else if should_launch(jumping, was_jumping, on_ground, air_jumped) {
-                let _ = entity.set_velocity(&mut *host, [vel[0], LAUNCH_VELOCITY, vel[2]]);
-                self.air_jumped.lock().unwrap().insert(*entity_id);
-            }
-
-            // Pantulan: mendarat setelah jatuh kencang -> memantul ke atas.
-            if on_ground && !was_on_ground {
-                if let Some(bounce_vy) = bounce_velocity(prev_vy) {
-                    let _ = entity.set_velocity(&mut *host, [vel[0], bounce_vy, vel[2]]);
-                    let _ = entity.reset_fall_distance(&mut *host);
-                }
-            }
-
-            // Biome panas: terbakar selama di biome bersuhu >= 1.0.
-            if check_biome {
-                if let Some(level) = entity.level(&*host) {
-                    if let Some(block_pos) = entity.block_position(&*host) {
-                        if let Some(biome) = level.biome_at(&*host, block_pos) {
-                            if let Some(props) = level.biome_properties(&*host, &biome) {
-                                if is_hot_biome(props.temperature) {
-                                    let _ = entity.set_remaining_fire_ticks(&mut *host, FIRE_TICKS);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Summon slime (dari `/slime summon`).
-            if self.summon_requested.lock().unwrap().remove(entity_id) {
-                let pos = entity.position(&*host);
-                let level = entity.level(&*host);
-                let mut summoned = false;
-                if let (Some(pos), Some(level)) = (pos, level) {
-                    if let Some(slime) = level.spawn_mob(
-                        &mut *host,
-                        SUMMON_KIND,
-                        [pos[0], pos[1] + 1.0, pos[2]],
-                        SpawnReason::MobSummoned,
-                    ) {
-                        let _ = slime.merge_nbt(&mut *host, summon_nbt());
-                        summoned = true;
-                    }
-                }
-                if summoned {
-                    if let Some(uuid) = self.uuid_of(*entity_id) {
-                        if let Some(player) = host.player(uuid) {
-                            let _ = player.tell(
-                                &mut *host,
-                                Text::literal("Slime kecil dipanggil untuk membantumu!"),
-                            );
-                        }
-                    }
-                }
-            }
-
-            self.was_jumping.lock().unwrap().insert(*entity_id, jumping);
-            self.prev_vy.lock().unwrap().insert(*entity_id, vel[1]);
-            self.prev_on_ground.lock().unwrap().insert(*entity_id, on_ground);
-        }
     }
 }
 
